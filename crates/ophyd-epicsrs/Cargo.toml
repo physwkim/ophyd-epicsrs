@@ -21,7 +21,7 @@ numpy = "0.24"
 # patch — see docs/pva_single_get_async_perf.md for the rationale and
 # upstream PR target.
 pyo3-async-runtimes = { git = "https://github.com/physwkim/pyo3-async-runtimes.git", branch = "perf-opt", features = ["tokio-runtime"] }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "sync", "macros"] }
 parking_lot = "0.12"
 # tracing's "log" feature: when no Subscriber is registered, every
 # tracing event is emitted as a log::Record so pyo3-log can forward it

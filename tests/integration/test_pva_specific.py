@@ -136,7 +136,9 @@ async def test_async_pva_ntenum_int_put_routes_via_field_path(pva_ctx):
     Drives the cache via `get_value_async` (also an async-only path),
     then performs the put via `put_async`, then verifies the IOC
     actually accepted the new value."""
-    pv = pva_ctx.create_pv("mini:KohzuModeBO")
+    # kohzuCtl writes KohzuModeBO back to Manual every 2 s while the DCM
+    # readbacks are 0; a round-trip needs a PV no IOC logic writes.
+    pv = pva_ctx.create_pv("mini:KohzuSpeedCtrl")
     assert pv.wait_for_connection(timeout=3.0)
 
     # Async-only flow — no sync get_with_metadata anywhere. This is
@@ -161,22 +163,22 @@ async def test_async_pva_ntenum_int_put_routes_via_field_path(pva_ctx):
 @pytest.mark.asyncio
 async def test_async_pva_ntenum_via_ophyd_async_strict_enum():
     """The full ophyd-async path: a `StrictEnum` typed `SignalRW`
-    bound to a PVA NTEnum PV. `await sig.set(KohzuMode.AUTO)` goes
+    bound to a PVA NTEnum PV. `await sig.set(SpeedCtrl.ENABLE)` goes
     through the EpicsRsSignalBackend's `_EnumConverter.to_wire`
     (label string → int index) and then `EpicsRsPvaPV.put_async(int)`
     — both layers must agree, otherwise the set silently no-ops."""
     from ophyd_async.core import StrictEnum
     from ophyd_epicsrs.ophyd_async import epicsrs_signal_rw
 
-    class KohzuMode(StrictEnum):
-        MANUAL = "Manual"
-        AUTO = "Auto"
+    class SpeedCtrl(StrictEnum):
+        DISABLE = "Disable"
+        ENABLE = "Enable"
 
-    sig = epicsrs_signal_rw(KohzuMode, "pva://mini:KohzuModeBO")
+    sig = epicsrs_signal_rw(SpeedCtrl, "pva://mini:KohzuSpeedCtrl")
     await sig.connect()
 
     initial = await sig.get_value()
-    target = KohzuMode.AUTO if initial == KohzuMode.MANUAL else KohzuMode.MANUAL
+    target = SpeedCtrl.ENABLE if initial == SpeedCtrl.DISABLE else SpeedCtrl.DISABLE
 
     await sig.set(target)
     await asyncio.sleep(0.3)

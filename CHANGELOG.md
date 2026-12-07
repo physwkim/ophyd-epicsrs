@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.14.1 (2026-12-07)
+
+### Fixed
+
+- **A CA signal no longer misses its access rights at connect.**
+  `EpicsRsPV` subscribed to the channel's connection events from a
+  task started after the channel was created, so an
+  `AccessRightsChanged` sent before that task ran reached no
+  receiver and the signal timed out connecting (4 of 60 runs of the
+  100-signal `pv_reuse` test against epics-rs 0.37). The channel is
+  now created together with its event receiver, and a callback
+  registered later gets the current state once, then every change.
+
+### Changed
+
+- `EpicsRsPV.disconnect()` clears the callbacks; the connection
+  listener ends when the PV is dropped.
+
 ## v0.14.0 (2026-12-07)
 
 Bumps `epics-rs` 0.24.2 → 0.37.0. Minor bump for the behavior

@@ -6,15 +6,17 @@ use parking_lot::Mutex;
 use pyo3::exceptions::PyRuntimeError;
 use pyo3::prelude::*;
 use tokio::runtime::Runtime;
+use tokio::sync::{broadcast, mpsc};
 use tokio::task::JoinHandle;
 
 use epics_rs::base::error::CaError;
 use epics_rs::base::server::snapshot::{ControlInfo, DbrClass, DisplayInfo, EnumInfo, Snapshot};
 use epics_rs::base::types::DbFieldType;
 use epics_rs::base::types::EpicsValue;
-use epics_rs::ca::client::CaChannel;
+use epics_rs::ca::client::{CaChannel, ConnectionEvent};
 use epics_rs::ca::protocol::{DBE_ALARM, DBE_LOG, DBE_VALUE};
 
+use crate::conn_events::{ConnSlots, Delivery};
 use crate::convert::{epics_value_to_py, py_to_epics_value, snapshot_to_pydict};
 use crate::dispatch::MonitorHub;
 
@@ -177,8 +179,9 @@ pub struct EpicsRsPV {
     /// OLD subscription queued cannot reach the NEW callback during a
     /// `set_callback` resubscribe.
     monitor_generation: Arc<std::sync::atomic::AtomicU64>,
-    connection_callback: Arc<Mutex<Option<PyObject>>>,
-    access_callback: Arc<Mutex<Option<PyObject>>>,
+    conn: Arc<Mutex<ConnSlots<Arc<PyObject>>>>,
+    /// Wakes the connection listener to deliver to a new callback.
+    conn_wake: mpsc::UnboundedSender<()>,
     connection_task: Mutex<Option<JoinHandle<()>>>,
     /// The parent context's monitor dispatcher.
     hub: Arc<MonitorHub>,
@@ -194,10 +197,6 @@ pub struct EpicsRsPV {
     /// into the snapshot in `get_with_metadata` and `_on_monitor_event`
     /// before `snapshot_to_pydict` runs.
     cached_ctrl: Arc<Mutex<CachedCtrl>>,
-    /// Fire-and-forget probe tasks spawned by emit_current_*_state.
-    /// Tracked so Drop can abort in-flight `Python::with_gil` after
-    /// interpreter finalize — same teardown race as monitor_setup_task.
-    emit_tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Shared with the parent ``EpicsRsContext`` — decremented in Drop
     /// so ``EpicsRsContext::is_unused()`` knows when no PVs reference
     /// the singleton client.
@@ -208,6 +207,7 @@ impl EpicsRsPV {
     pub(crate) fn new(
         runtime: Arc<Runtime>,
         channel: CaChannel,
+        conn_rx: broadcast::Receiver<ConnectionEvent>,
         pvname: String,
         pv_count: Arc<AtomicUsize>,
         hub: Arc<MonitorHub>,
@@ -270,21 +270,32 @@ impl EpicsRsPV {
             })
         });
 
+        let native_type = Arc::new(Mutex::new(None));
+        let conn = Arc::new(Mutex::new(ConnSlots::new()));
+        let (conn_wake, wake_rx) = mpsc::unbounded_channel();
+        let connection_task = runtime.spawn(listen_for_connection_events(
+            pvname.clone(),
+            conn_rx,
+            wake_rx,
+            conn.clone(),
+            cached_ctrl.clone(),
+            native_type.clone(),
+        ));
+
         Self {
             runtime,
             channel: ch,
             pvname,
-            native_type: Arc::new(Mutex::new(None)),
+            native_type,
             monitor_task: Mutex::new(None),
             py_monitor_callback: Arc::new(Mutex::new(None)),
             monitor_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
-            connection_callback: Arc::new(Mutex::new(None)),
-            access_callback: Arc::new(Mutex::new(None)),
-            connection_task: Mutex::new(None),
+            conn,
+            conn_wake,
+            connection_task: Mutex::new(Some(connection_task)),
             hub,
             prefetch_handle: Mutex::new(Some(prefetch_handle)),
             cached_ctrl,
-            emit_tasks: Mutex::new(Vec::new()),
             pv_count,
         }
     }
@@ -361,59 +372,54 @@ impl EpicsRsPV {
             Err(_) => Err(ResolveError::Timeout),
         }
     }
+}
 
-    /// Best-effort injection of the current connection state for a newly
-    /// registered callback. This avoids blocking Python startup while still
-    /// covering the race where prefetch connected the channel before callback
-    /// registration completed.
-    fn emit_current_connection_state(&self) {
-        let channel = self.channel.clone();
-        let conn_cb_ref = self.connection_callback.clone();
-
-        let handle = self.runtime.spawn(async move {
-            if channel.info().await.is_ok() {
-                crate::safe_call!(Python::with_gil(|py| {
-                    let guard = conn_cb_ref.lock();
-                    if let Some(cb) = &*guard {
-                        let callback = cb.clone_ref(py);
-                        drop(guard);
-                        let _ = callback.call1(py, (true,));
-                    }
-                }));
+/// Fold and deliver the events of the receiver the channel was created
+/// with, so none is sent before a listener holds it.
+async fn listen_for_connection_events(
+    pvname: String,
+    mut events: broadcast::Receiver<ConnectionEvent>,
+    mut wake: mpsc::UnboundedReceiver<()>,
+    conn: Arc<Mutex<ConnSlots<Arc<PyObject>>>>,
+    cached_ctrl: Arc<Mutex<CachedCtrl>>,
+    native_type: Arc<Mutex<Option<DbFieldType>>>,
+) {
+    loop {
+        let event = tokio::select! {
+            received = events.recv() => match received {
+                Ok(event) => Some(event),
+                // The oldest events went; the kept ones end in the
+                // channel's current state.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => return,
+            },
+            woken = wake.recv() => match woken {
+                Some(()) => None,
+                None => return,
+            },
+        };
+        if let Some(ConnectionEvent::NativeTypeChanged { .. }) = event {
+            // The record was redefined or the channel reconnected to
+            // another IOC: the cached CTRL fields and native type describe
+            // the old one.
+            *cached_ctrl.lock() = CachedCtrl::default();
+            *native_type.lock() = None;
+        }
+        if let Some(event) = event {
+            crate::safe_debug!("{pvname}: connection event: {event:?}");
+        }
+        let deliveries = conn.lock().step(event);
+        if deliveries.is_empty() {
+            continue;
+        }
+        crate::safe_call!(Python::with_gil(|py| {
+            for (callback, delivery) in deliveries {
+                let _ = match delivery {
+                    Delivery::Connection(connected) => callback.call1(py, (connected,)),
+                    Delivery::Access(read, write) => callback.call1(py, (read, write)),
+                };
             }
-        });
-        // Reap finished probe handles before pushing so the Vec doesn't
-        // grow without bound across re-registrations. Probe tasks finish
-        // in milliseconds; this keeps the live-handle count bounded by
-        // in-flight probes only.
-        let mut tasks = self.emit_tasks.lock();
-        tasks.retain(|h| !h.is_finished());
-        tasks.push(handle);
-    }
-
-    /// Best-effort injection of the current access-rights state for a newly
-    /// registered callback. This is separate from connection injection because
-    /// ophyd registers the two callbacks sequentially.
-    fn emit_current_access_state(&self) {
-        let channel = self.channel.clone();
-        let access_cb_ref = self.access_callback.clone();
-
-        let handle = self.runtime.spawn(async move {
-            if let Ok(info) = channel.info().await {
-                crate::safe_call!(Python::with_gil(|py| {
-                    let guard = access_cb_ref.lock();
-                    if let Some(cb) = &*guard {
-                        let callback = cb.clone_ref(py);
-                        drop(guard);
-                        let _ =
-                            callback.call1(py, (info.access_rights.read, info.access_rights.write));
-                    }
-                }));
-            }
-        });
-        let mut tasks = self.emit_tasks.lock();
-        tasks.retain(|h| !h.is_finished());
-        tasks.push(handle);
+        }));
     }
 }
 
@@ -738,104 +744,19 @@ impl EpicsRsPV {
     }
 
     /// Set a connection callback.
-    fn set_connection_callback(&self, py: Python<'_>, callback: PyObject) {
-        *self.connection_callback.lock() = Some(callback.clone_ref(py));
-        self._start_event_task();
-        self.emit_current_connection_state();
+    fn set_connection_callback(&self, callback: PyObject) {
+        self.conn
+            .lock()
+            .set_connection_callback(Some(Arc::new(callback)));
+        let _ = self.conn_wake.send(());
     }
 
     /// Set an access rights callback.
-    fn set_access_callback(&self, py: Python<'_>, callback: PyObject) {
-        *self.access_callback.lock() = Some(callback.clone_ref(py));
-        self._start_event_task();
-        self.emit_current_access_state();
-    }
-
-    /// Start the background task for connection/access events.
-    /// Self-healing: if the broadcast channel closes (e.g. epics-rs
-    /// reconnection cycle), the task resubscribes automatically.
-    fn _start_event_task(&self) {
-        let mut guard = self.connection_task.lock();
-        if let Some(ref handle) = *guard
-            && !handle.is_finished()
-        {
-            return; // still running
-        }
-        // no task yet, or it died — (re)start below
-
-        let channel = self.channel.clone();
-        let conn_cb_ref = self.connection_callback.clone();
-        let access_cb_ref = self.access_callback.clone();
-        let cached_ctrl_ref = self.cached_ctrl.clone();
-        let native_type_ref = self.native_type.clone();
-        let pvname = self.pvname.clone();
-        let handle = self.runtime.spawn(async move {
-            loop {
-                let mut rx = channel.connection_events();
-                while let Ok(event) = rx.recv().await {
-                    use epics_rs::ca::client::ConnectionEvent;
-                    match event {
-                        ConnectionEvent::Connected => {
-                            crate::safe_call!(Python::with_gil(|py| {
-                                let guard = conn_cb_ref.lock();
-                                if let Some(cb) = &*guard {
-                                    let callback = cb.clone_ref(py);
-                                    drop(guard);
-                                    let _ = callback.call1(py, (true,));
-                                }
-                            }));
-                        }
-                        ConnectionEvent::Disconnected => {
-                            crate::safe_call!(Python::with_gil(|py| {
-                                let guard = conn_cb_ref.lock();
-                                if let Some(cb) = &*guard {
-                                    let callback = cb.clone_ref(py);
-                                    drop(guard);
-                                    let _ = callback.call1(py, (false,));
-                                }
-                            }));
-                        }
-                        ConnectionEvent::AccessRightsChanged { read, write } => {
-                            crate::safe_call!(Python::with_gil(|py| {
-                                let guard = access_cb_ref.lock();
-                                if let Some(cb) = &*guard {
-                                    let callback = cb.clone_ref(py);
-                                    drop(guard);
-                                    let _ = callback.call1(py, (read, write));
-                                }
-                            }));
-                        }
-                        // epics-rs 0.24 folded the old `Unresponsive` variant
-                        // into `Disconnected` (CA's unresponsiveCircuitNotify
-                        // calls the same disconnectNotify as a socket close),
-                        // so an echo timeout now emits the `False` connection
-                        // callback above — matching C CA / pyepics.
-                        ConnectionEvent::NativeTypeChanged { .. } => {
-                            // Record was redefined on the IOC (e.g. `mbbi`
-                            // replaced with `ai`) OR the channel
-                            // reconnected to a different IOC. The cached
-                            // CTRL metadata (units, enum_strs, limits)
-                            // now describes the OLD type — keeping it
-                            // would silently re-inject stale fields into
-                            // subsequent DBR_TIME reads and monitor
-                            // events (most visibly: enum char_value
-                            // resolves to the WRONG label). Drop both
-                            // the cached_ctrl and the cached
-                            // native_type so the next read repopulates
-                            // them from the new record.
-                            *cached_ctrl_ref.lock() = CachedCtrl::default();
-                            *native_type_ref.lock() = None;
-                        }
-                    }
-                    crate::safe_debug!("{pvname}: connection event: {event:?}");
-                }
-                // Broadcast channel closed — resubscribe after brief pause
-                crate::safe_debug!("{pvname}: connection event stream ended, resubscribing");
-                tokio::time::sleep(Duration::from_millis(100)).await;
-            }
-        });
-
-        *guard = Some(handle);
+    fn set_access_callback(&self, callback: PyObject) {
+        self.conn
+            .lock()
+            .set_access_callback(Some(Arc::new(callback)));
+        let _ = self.conn_wake.send(());
     }
 
     fn clear_monitors(&self) {
@@ -847,11 +768,9 @@ impl EpicsRsPV {
 
     fn disconnect(&self) {
         self.clear_monitors();
-        *self.connection_callback.lock() = None;
-        *self.access_callback.lock() = None;
-        if let Some(handle) = self.connection_task.lock().take() {
-            handle.abort();
-        }
+        let mut conn = self.conn.lock();
+        conn.set_connection_callback(None);
+        conn.set_access_callback(None);
     }
 
     // ===== async surface (pyo3-async-runtimes) =====
@@ -1189,18 +1108,20 @@ impl Drop for EpicsRsPV {
     /// Abort every spawned task.
     ///
     /// Without this, every PV that the Python wrapper GCs leaks all of
-    /// its background tasks: the connection_task / monitor_task self-
-    /// healing loops never terminate (they retry forever), and any
-    /// fire-and-forget emit_current_*_state probe can outlive the
-    /// interpreter and panic on `Python::with_gil`. Particularly bad
+    /// its background tasks: the monitor_task self-healing loop never
+    /// terminates (it retries forever), and the connection listener can
+    /// outlive the interpreter and panic on `Python::with_gil`. Particularly bad
     /// for the legacy `_shim.caget`/`caput` path which creates a fresh
     /// EpicsRsShimPV for every call — without this, every caget is a
     /// permanent task leak.
     fn drop(&mut self) {
         // Drop callback Pythons first so any in-flight task that races
         // through `Python::with_gil` finds the slot empty (no-op call).
-        *self.connection_callback.lock() = None;
-        *self.access_callback.lock() = None;
+        {
+            let mut conn = self.conn.lock();
+            conn.set_connection_callback(None);
+            conn.set_access_callback(None);
+        }
         *self.py_monitor_callback.lock() = None;
 
         if let Some(h) = self.monitor_task.lock().take() {
@@ -1210,9 +1131,6 @@ impl Drop for EpicsRsPV {
             h.abort();
         }
         if let Some(h) = self.prefetch_handle.lock().take() {
-            h.abort();
-        }
-        for h in self.emit_tasks.lock().drain(..) {
             h.abort();
         }
         // Decrement the parent context's live-PV counter so

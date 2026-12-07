@@ -197,11 +197,12 @@ impl EpicsRsContext {
 
     /// Create a PV channel for the given name.
     fn create_pv(&self, pvname: &str) -> EpicsRsPV {
-        let channel = self.client.create_channel(pvname);
+        let (channel, conn_rx) = self.client.create_channel_with_events(pvname, 0);
         self.pv_count.fetch_add(1, Ordering::AcqRel);
         EpicsRsPV::new(
             self.runtime.clone(),
             channel,
+            conn_rx,
             pvname.to_string(),
             self.pv_count.clone(),
             self.hub.clone(),

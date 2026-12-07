@@ -161,12 +161,10 @@ class EpicsRsShimPV:
         self._pv.set_access_callback(self._on_access_change)
 
     def _on_connection_change(self, connected):
-        # Deduplicate: the Rust layer fires this from both
-        # emit_current_connection_state (one-shot probe) and the
-        # connection_events() stream, plus wait_for_connection's
-        # explicit invocation when self.connected is False. Without
-        # this guard the user's connection_callback could be called
-        # 2-3x for a single physical connect.
+        # Deduplicate: the Rust connection listener and
+        # wait_for_connection's explicit invocation when self.connected
+        # is False both report a connect. Without this guard the user's
+        # connection_callback could be called twice for one connect.
         if self.connected == connected:
             return
         self.connected = connected

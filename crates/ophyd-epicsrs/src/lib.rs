@@ -1,3 +1,4 @@
+mod conn_events;
 pub mod context;
 pub mod convert;
 pub mod dispatch;

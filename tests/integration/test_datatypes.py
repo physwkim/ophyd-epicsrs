@@ -90,19 +90,21 @@ def test_pva_ntenum_put_index(pva_ctx):
     puts via `pvput_field("value.index", ...)`. The same routing now
     also runs in `put_async` / `put_nowait_async` so ophyd-async
     `await sig.set(MyEnum.X)` works."""
-    pv = pva_ctx.create_pv("mini:KohzuModeBO")
+    # kohzuCtl writes KohzuModeBO back to Manual every 2 s while the DCM
+    # readbacks are 0; a round-trip needs a PV no IOC logic writes.
+    pv = pva_ctx.create_pv("mini:KohzuSpeedCtrl")
     assert pv.wait_for_connection(timeout=3.0)
     # First get populates the NTEnum cache used by the put-routing.
     initial = pv.get_with_metadata(timeout=2.0)["char_value"]
-    target = "Auto" if initial == "Manual" else "Manual"
-    target_idx = 1 if target == "Auto" else 0
+    target = "Enable" if initial == "Disable" else "Disable"
+    target_idx = 1 if target == "Enable" else 0
 
     pv.put(target_idx, wait=True, timeout=2.0)
     time.sleep(0.3)
     assert pv.get_with_metadata(timeout=2.0)["char_value"] == target
 
     # Restore initial state so following tests start from a known mode.
-    initial_idx = 0 if initial == "Manual" else 1
+    initial_idx = 0 if initial == "Disable" else 1
     pv.put(initial_idx, wait=True, timeout=2.0)
 
 

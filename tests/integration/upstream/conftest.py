@@ -144,7 +144,8 @@ def signal_test_ioc(request):
     - read_write → mini:dot:cam1:AcquireTime  (ao that round-trips on put)
     - pair_set   → mini:dot:cam1:AcquireTime  (setpoint side)
     - pair_rbv   → mini:dot:cam1:AcquireTime_RBV (readback side)
-    - bool_enum  → mini:KohzuModeBO           (bo / NTEnum, 2 enum strs)
+    - bool_enum  → mini:KohzuSpeedCtrl        (bo / NTEnum, 2 enum strs;
+                   not KohzuModeBO, which kohzuCtl writes back to Manual)
 
     Tests that asked for `set_severity` / `alarm_status` (alarm-injection
     records), `path` (string PVs), or `waveform` (mini's only waveform
@@ -160,7 +161,7 @@ def signal_test_ioc(request):
         "read_write": "mini:dot:cam1:AcquireTime",
         "pair_set": "mini:dot:cam1:AcquireTime",
         "pair_rbv": "mini:dot:cam1:AcquireTime_RBV",
-        "bool_enum": "mini:KohzuModeBO",
+        "bool_enum": "mini:KohzuSpeedCtrl",
     }
 
     sig = EpicsSignalRO(pvs["read_only"], name="check")

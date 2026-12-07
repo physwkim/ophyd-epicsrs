@@ -1,5 +1,45 @@
 # Changelog
 
+## v0.14.0 (2026-12-07)
+
+Bumps `epics-rs` 0.24.2 → 0.37.0. Minor bump for the behavior
+changes inherited from upstream (see below). Building from source
+needs Rust 1.98.
+
+### Behavior changes (inherited from epics-rs 0.33–0.37)
+
+- **CA reads and writes use the caller's timeout.**
+  `put(timeout=None)` now waits as long as the put takes, where
+  0.24's own 30 s `EPICS_CA_PUT_TIMEOUT` ended it.
+- **A CA get or put on an unresponsive or dropping circuit fails at
+  once** with a disconnect error instead of waiting out its timeout;
+  an unresponsive circuit no longer accepts a put that lands when the
+  IOC resumes.
+- **CA refusals carry libca's status.** A get or put without the
+  access right, with a bad count or with an over-long string raises
+  with the ECA_NORDACCESS, ECA_NOWTACCESS, ECA_BADCOUNT or ECA_BADSTR
+  message, where it reported ECA_GETFAIL or ECA_PUTFAIL.
+- **A string put to a PVA NTEnum writes only `value.index` and
+  refuses a choice label.** ophyd and the ophyd-async enum converter
+  already send the index; a label put through `EpicsRsPvaPV.put` or
+  an ophyd-async `str` signal raises.
+- **A typed PVA structure put** (`put_pv_field_async`, an ophyd-async
+  `Table`) writes only the members it names and leaves the PV's other
+  members alone.
+
+### Fixed
+
+- **ophyd-async 0.21.6+ works again.** `EpicsRsSignalBackend`
+  implements `get_location`, which ophyd-async added in 0.21.4 and
+  enforces since 0.21.6, where constructing any signal failed;
+  `SignalRW.locate()` returns the setpoint and readback.
+- **A CA or PVA get or put returns after the monitor callbacks for
+  the updates received before it**, as libca and pvxs order them, so
+  a get after a waited put sees the value put. A context's monitor
+  callbacks run on one thread in arrival order.
+- **The first `get_with_metadata` reads the PV** instead of returning
+  the snapshot prefetched at connect, which could predate a put.
+
 ## v0.13.0 (2026-07-19)
 
 Bumps `epics-rs` 0.17.2 → 0.24.2 and pins the `ophyd` Python

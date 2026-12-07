@@ -255,6 +255,9 @@ async def test_ophyd_async_ca_signal_rw():
     await asyncio.sleep(0.2)
     v = await sig.get_value()
     assert abs(v - 0.789) < 1e-6
+    loc = await sig.locate()
+    assert abs(loc["setpoint"] - 0.789) < 1e-6
+    assert abs(loc["readback"] - 0.789) < 1e-6
 
 
 @pytest.mark.asyncio
@@ -277,6 +280,9 @@ async def test_ophyd_async_pva_signal_rw():
     v = await sig.get_value()
     print(f"\n  PVA round-trip: set 0.321 → read {v:.4f}")
     assert abs(v - 0.321) < 1e-6
+    loc = await sig.locate()
+    assert abs(loc["setpoint"] - 0.321) < 1e-6
+    assert abs(loc["readback"] - 0.321) < 1e-6
 
 
 @pytest.mark.asyncio

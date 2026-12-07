@@ -211,3 +211,21 @@ async def test_get_datakey_emits_choices_for_enum():
     backend._read_pv_native.get_reading_async = AsyncMock(return_value=md)
     dk = await backend.get_datakey("ca://X")
     assert dk["choices"] == ["A", "B", "C"]
+
+
+# ---------- get_location (ophyd-async >= 0.21.4, enforced since 0.21.6) ----------
+
+
+async def test_get_location_same_pv_is_one_snapshot():
+    backend = _make_backend(float)
+    await backend.connect(timeout=1.0)
+    backend._read_pv_native.get_value_async = AsyncMock(side_effect=[1.5, 2.5])
+    assert await backend.get_location() == {"setpoint": 1.5, "readback": 1.5}
+
+
+async def test_get_location_reads_setpoint_from_write_pv():
+    backend = _make_backend(float, read_pv="TEST:RBV", write_pv="TEST:SP")
+    await backend.connect(timeout=1.0)
+    backend._write_pv_native.get_value_async = AsyncMock(return_value=1.0)
+    backend._read_pv_native.get_value_async = AsyncMock(return_value=2.0)
+    assert await backend.get_location() == {"setpoint": 1.0, "readback": 2.0}

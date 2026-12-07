@@ -13,7 +13,7 @@ import logging
 from enum import Enum
 from typing import Any
 
-from bluesky.protocols import Reading
+from bluesky.protocols import Location, Reading
 from event_model import DataKey
 from ophyd_async.core import (
     Callback,
@@ -209,9 +209,20 @@ class EpicsRsSignalBackend(EpicsSignalBackend[SignalDatatypeT]):
         raw = await self._read_pv_native.get_value_async(timeout=self._GET_TIMEOUT)
         return self._converter.to_python(raw)
 
+    # ophyd-async < 0.21.4 locates through get_setpoint; get_location
+    # replaced it in 0.21.4 and is enforced since 0.21.6.
     async def get_setpoint(self) -> SignalDatatypeT:
         raw = await self._write_pv_native.get_value_async(timeout=self._GET_TIMEOUT)
         return self._converter.to_python(raw)
+
+    async def get_location(self) -> Location[SignalDatatypeT]:
+        if self.write_pv == self.read_pv:
+            setpoint = readback = await self.get_value()
+        else:
+            setpoint, readback = await asyncio.gather(
+                self.get_setpoint(), self.get_value()
+            )
+        return Location(setpoint=setpoint, readback=readback)
 
     async def get_reading(self) -> Reading[SignalDatatypeT]:
         md = await self._read_pv_native.get_reading_async(

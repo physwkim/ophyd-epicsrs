@@ -1,5 +1,19 @@
 # Changelog
 
+## v0.14.2 (2026-12-12)
+
+Dependency patch: bumps `epics-rs` 0.37.0 → 0.38.0. The Python API
+is unchanged.
+
+### Fixed (inherited from epics-rs 0.38)
+
+- **A CA connect no longer stalls after lost searches.** A search
+  waiting on an early search timer is sent within the timer's window,
+  where a timer that got no answer could leave a backlog unsent for
+  hours.
+- **A PVA put of a value that does not convert into the field's type
+  fails.** It wrote zero, an empty array or null and reported success.
+
 ## v0.14.1 (2026-12-07)
 
 ### Fixed

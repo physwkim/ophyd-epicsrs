@@ -1,5 +1,10 @@
 # Changelog
 
+## v0.14.4 (2026-12-17)
+
+Dependency patch: bumps `epics-rs` 0.38.1 → 0.38.2. The Python API
+is unchanged.
+
 ## v0.14.3 (2026-12-15)
 
 Dependency patch: bumps `epics-rs` 0.38.0 → 0.38.1. The Python API
